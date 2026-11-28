@@ -95,7 +95,8 @@ def create_top10_csv_data(
     # For the non-top 10 videos, we don't care about tie breaks, so remove the
     # Notes for those entries.
     for record in non_top_10_records:
-        record["Notes"] = ""
+        if record["Notes"] == 'Tie broken randomly by computer':
+            record['Notes'] = ''
 
     # If any of the non-top 10 videos would have made it into the top 10 but
     # were excluded due to a tie break, add a special note for them.
@@ -192,52 +193,41 @@ def calc_ranked_records(
     total_voters = (vote_counts > 0).sum()
     scores, total_score = scoring_func(titles_df)
 
-    title_percentages = {
-        title: (score / total_score) * 100 for title, score in scores.items()
-    }
+    scores_df = pd.DataFrame(scores.items(), columns=['Title', 'Votes'])
+    scores_df['Percentage'] = (scores_df['Votes'] * 100 / total_score).map(lambda p: f'{p:.4f}%')
+    scores_df['Uploader'] = scores_df['Title'].map(titles_to_uploaders)
+    scores_df['URL'] = scores_df['Title'].map(titles_to_urls)
+    scores_df['Notes'] = ''
 
-    # If any titles have the same percentage of votes, then they are tied, and
-    # we need to break such ties in order to produce a ranked top 10. To do this
-    # we group each title by its percentage, then build a ranked top 10 by
-    # randomly sampling each group, highest percentage first.
-    percentage_groups = {}
-    for title, percentage in title_percentages.items():
-        if percentage not in percentage_groups:
-            percentage_groups[percentage] = []
-        percentage_groups[percentage].append(title)
+    # If any row has the same score, then they are tied, and we need to break
+    # such ties in order to produce a ranked top 10. To do this we group each row
+    # by its score, then build a ranked top 10 by randomly shuffling within each group.
+    scores_df = scores_df.groupby('Votes').apply(lambda tied: tied.sample(frac=1)).reset_index('Votes')
+    # Groupby sorts in ascending order so it needs to be reversed
+    scores_df = scores_df.iloc[::-1].reset_index(drop=True)
+    scores_df.loc[scores_df['Votes'].duplicated(keep=False), 'Notes'] = 'Tie broken randomly by computer'
 
-    sorted_percentages = sorted(percentage_groups, reverse=True)
+    # Temporarily set uploaders to the url so that they are not treated as the same
+    scores_df.loc[scores_df['Uploader'].isna(), 'Uploader'] = scores_df['URL']
 
-    ranked_titles = []
-    tie_broken = {}
-    for percentage in sorted_percentages:
-        percentage_group = percentage_groups[percentage]
-        tie_break_needed = len(percentage_group) > 1
-        while len(percentage_group) > 0:
-            sampled_title = sample_item_without_replacement(percentage_group)
-            ranked_titles.append(sampled_title)
-            tie_broken[sampled_title] = False
-            if tie_break_needed:
-                tie_broken[sampled_title] = True
+    # If the same creator places multiple times, allow only their highest
+    # placing video in the top 10, and put the rest in honorable mentions
+    duplicated_creators = scores_df['Uploader'].duplicated()
+    scores_df.loc[duplicated_creators, 'Notes'] = 'Duplicate Creator'
+    duplicates = scores_df[duplicated_creators]
+    non_duplicate = scores_df[~duplicated_creators]
 
-    # Create the list of records, ordered by ranking.
-    records = []
-    for title in ranked_titles:
-        uploader = titles_to_uploaders[title]
-        record = {
-            "Title": title,
-            "Uploader": uploader if uploader is not None else "",
-            "Percentage": f"{title_percentages[title]:.4f}%",
-            "Votes": scores[title],
-            "Max Votes": total_score,
-            "Total Voters": total_voters,
-            "URL": titles_to_urls[title],
-            "Notes": "Tie broken randomly by computer" if tie_broken[title] else "",
-        }
+    top_10 = non_duplicate.iloc[:10]
+    # Reshuffle remainder ties since duplicates are added into that group
+    remainder = pd.concat([duplicates, non_duplicate.iloc[10:]]).groupby('Votes').apply(lambda tied: tied.sample(frac=1)).reset_index('Votes')
+    remainder = remainder.iloc[::-1]
 
-        records.append(record)
+    final: pd.DataFrame = pd.concat([top_10, remainder])
+    final.loc[final['Uploader'] == final['URL'], 'Uploader'] = ''
+    final['Max Votes'] = total_score
+    final['Total Voters'] = total_voters
 
-    return records
+    return final[['Title', 'Uploader', 'Percentage', 'Votes', 'Max Votes', 'Total Voters', 'URL', 'Notes']].to_dict('records')
 
 
 def score_by_total_votes(title_rows: pd.DataFrame):
